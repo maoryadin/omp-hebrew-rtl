@@ -1,14 +1,17 @@
 /**
- * Readable Hebrew in Ghostty, which draws every row left to right (ghostty-org/ghostty#1442).
+ * Readable Hebrew in terminals that draw rows left to right: Ghostty (ghostty-org/ghostty#1442) and
+ * Orca's xterm.js (stablyai/orca#11350).
  *
  * Reorders Hebrew rows into visual order (Unicode bidi, macOS system ICU) just before omp's frame
  * writer puts them on screen. Display only: the prompt, session and model keep the logical text.
+ * The terminal copies what is on screen, so Hebrew copied from omp is put back in logical order on
+ * the clipboard.
  *
  * omp has no hook for this, so it wraps `FrameWriter.present`/`hold` (internal API, may move in an
- * omp update). Active only in Ghostty; a terminal with its own bidi would reverse the text again.
- * Remove this file and restart omp to uninstall.
+ * omp update). Off in every other terminal: one with its own bidi would reverse the text again.
+ * Installs once per process: restart omp after changing or removing this file.
  */
-import { dlopen, ptr } from "bun:ffi";
+import { dlopen, type Pointer } from "bun:ffi";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { FramePlan } from "@oh-my-pi/pi-tui/driver/contract";
 import { FrameWriter } from "@oh-my-pi/pi-tui/driver/output/writer";
@@ -27,12 +30,43 @@ const LEAD = /^\s*(?:(?:[-*+•‣◦»›❯>]|\p{So}|\p{Co}|\d+[.)])\s+)*/u;
 /** This many blanks in a row separate two columns. */
 const COLUMN_GAP = 3;
 const LINK_CLOSE = "\x1b]8;;\x1b\\";
-const CACHE_ROWS = 4096;
+/** Rows kept, drawn and logical: how far back a copied row is still recognized. */
+const CACHE_ROWS = 8192;
+/** How often the clipboard's change counter is read (about a microsecond). */
+const CLIPBOARD_POLL_MS = 150;
+/** The marks of {@link TerminalProfile}, only after Hebrew: emoji hold joiners of their own. */
+const MARKS = /(?<=[\u0590-\u05ff\ufb1d-\ufb4f])[\u200d\u200e]/g;
+/** A Hebrew letter without its mark: text that was not (only) drawn here. */
+const UNMARKED = /[\u05d0-\u05f2\ufb1d-\ufb4f](?!\p{M}*[\u200d\u200e])/u;
+
+interface TerminalProfile {
+	/** Bundle id: the clipboard is read only while this app is in front. */
+	readonly app: string;
+	/**
+	 * Invisible character after each drawn Hebrew letter, in the letter's cell. It comes along when the
+	 * text is copied, which tells drawn text from any other.
+	 */
+	readonly mark: string;
+}
+
+/** Supported terminals by `TERM_PROGRAM`. */
+const TERMINALS: Readonly<Record<string, TerminalProfile | undefined>> = {
+	// A zero-width joiner: Ghostty drops direction marks, and skips this one when it picks a font.
+	ghostty: { app: "com.mitchellh.ghostty", mark: "\u200d" },
+	// A left-to-right mark: Orca hands runs of Hebrew to the browser, which reorders them, but only away
+	// from the cursor and within one color. The mark ends the run at every letter, so the order sent is
+	// the order drawn.
+	Orca: { app: "com.stablyai.orca", mark: "\u200e" },
+};
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 interface Cell {
+	/** What is drawn; `source` is the same cell in the logical row. */
 	text: string;
+	readonly source: string;
+	/** Position in the logical row. */
+	readonly index: number;
 	readonly width: number;
 	readonly sgr: string;
 	readonly link: string;
@@ -45,6 +79,14 @@ interface Drawn {
 	readonly row: string;
 	/** Caret column on the drawn row. */
 	readonly caret: number;
+}
+
+/** A drawn row with what it takes to get its logical text back. */
+interface CachedRow extends Drawn {
+	readonly source: string;
+	readonly sourceCaret: number;
+	/** The drawn text without escapes and marks, as a terminal copies it. */
+	readonly plain: string;
 }
 
 /** Styled row to cells; undefined when it carries anything but text, colors and links (images). */
@@ -64,7 +106,7 @@ function parse(row: string): Cell[] | undefined {
 		const sgr = state.open();
 		for (const { segment } of graphemes.segment(token.text)) {
 			const width = visibleWidth(segment);
-			cells.push({ text: segment, width, sgr, link, col, rtl: false });
+			cells.push({ text: segment, source: segment, index: cells.length, width, sgr, link, col, rtl: false });
 			col += width;
 		}
 	}
@@ -108,11 +150,20 @@ function isRtl(text: string): boolean {
 	return (balance || first) > 0;
 }
 
-/** Draws a styled row in visual order; `caret` is its column on the logical row, -1 for none. */
-export type RowRenderer = (row: string, caret?: number) => Drawn;
+/** The Hebrew rows of one terminal. */
+export interface HebrewRows {
+	/** A styled row in visual order; `caret` is its column on the logical row, -1 for none. */
+	draw(row: string, caret?: number): Drawn;
+	/**
+	 * Text copied off the screen in logical order, or undefined when it was not drawn here. The marks
+	 * tell: logical text has none, so neither other text nor a restored copy is ever taken for a drawn
+	 * one.
+	 */
+	restore(copied: string): string | undefined;
+}
 
-/** Visual-order row renderer over the system ICU. */
-export function createRenderer(): RowRenderer {
+/** Visual-order rows over the system ICU; `mark` follows every Hebrew letter that is drawn. */
+export function createRows(mark: string): HebrewRows {
 	const { symbols: icu } = dlopen("/usr/lib/libicucore.dylib", {
 		ubidi_open: { args: [], returns: "ptr" },
 		ubidi_setPara: { args: ["ptr", "ptr", "i32", "u8", "ptr", "ptr"], returns: "void" },
@@ -121,7 +172,7 @@ export function createRenderer(): RowRenderer {
 		u_charMirror: { args: ["i32"], returns: "i32" },
 	});
 	const bidi = icu.ubidi_open();
-	const cache = new Map<string, Drawn>();
+	const cache = new Map<string, CachedRow>();
 
 	/** `run` in visual order; undefined if ICU refuses it. */
 	function reorder(run: readonly Cell[]): Cell[] | undefined {
@@ -139,8 +190,8 @@ export function createRenderer(): RowRenderer {
 		}
 		const error = new Int32Array(1);
 		const map = new Int32Array(text.length);
-		icu.ubidi_setPara(bidi, ptr(units), units.length, isRtl(text) ? 1 : 0, null, ptr(error));
-		icu.ubidi_getVisualMap(bidi, ptr(map), ptr(error));
+		icu.ubidi_setPara(bidi, units, units.length, isRtl(text) ? 1 : 0, null, error);
+		icu.ubidi_getVisualMap(bidi, map, error);
 		if (error[0]! > 0) return undefined;
 		const visual: Cell[] = [];
 		const seen = new Set<number>();
@@ -154,15 +205,16 @@ export function createRenderer(): RowRenderer {
 			else if (cell.rtl && cell.text.length === 1) {
 				cell.text = String.fromCharCode(icu.u_charMirror(cell.text.charCodeAt(0)));
 			}
+			if (HEBREW.test(cell.text)) cell.text += mark;
 			visual.push(cell);
 		}
 		return visual;
 	}
 
-	function draw(row: string, caret: number): Drawn {
-		const same = { row, caret };
+	/** The cells of `row` in visual order and its caret there; undefined for rows left as they are. */
+	function layout(row: string, caret: number): { readonly cells: readonly Cell[]; readonly caret: number } | undefined {
 		const cells = parse(row);
-		if (!cells) return same;
+		if (!cells) return undefined;
 		const blank = (i: number): boolean => cells[i]!.text === " ";
 		const border = (i: number): boolean => {
 			const { text, col } = cells[i]!;
@@ -197,7 +249,7 @@ export function createRenderer(): RowRenderer {
 			for (let length = 0; start < end && length < lead; start++) length += cells[start]!.text.length;
 			const run = cells.slice(start, end);
 			const visual = run.some(cell => HEBREW.test(cell.text)) ? reorder(run) : run;
-			if (!visual) return same;
+			if (!visual) return undefined;
 			out.push(...cells.slice(from, start));
 			if (visual !== run) {
 				const first = run[0]!.col;
@@ -214,7 +266,7 @@ export function createRenderer(): RowRenderer {
 			out.push(...visual, ...cells.slice(end, to));
 			from = to;
 		}
-		return { row: serialize(out), caret: drawnCaret };
+		return { cells: out, caret: drawnCaret };
 
 		/** Only blanks between `i` and the caret. */
 		function trailing(i: number): boolean {
@@ -223,16 +275,64 @@ export function createRenderer(): RowRenderer {
 		}
 	}
 
-	return (row, caret = -1) => {
-		if (!HEBREW.test(row)) return { row, caret };
-		const key = `${caret} ${row}`;
-		let drawn = cache.get(key);
-		if (!drawn) {
-			drawn = draw(row, caret);
-			if (cache.size >= CACHE_ROWS) cache.delete(cache.keys().next().value!);
-			cache.set(key, drawn);
+	/** Logical text of `line` if it is (part of) a drawn row. */
+	function lookup(line: string): string | undefined {
+		for (const row of cache.values()) {
+			const from = row.plain.indexOf(line);
+			if (from === -1) continue;
+			const picked: Cell[] = [];
+			let at = 0;
+			for (const cell of layout(row.source, row.sourceCaret)?.cells ?? []) {
+				if (at >= from && at < from + line.length) picked.push(cell);
+				at += cell.text.replace(MARKS, "").length;
+			}
+			return picked
+				.sort((a, b) => a.index - b.index)
+				.map(cell => cell.source)
+				.join("");
 		}
-		return drawn;
+		return undefined;
+	}
+
+	return {
+		draw(row, caret = -1) {
+			if (!HEBREW.test(row)) return { row, caret };
+			const key = `${caret} ${row}`;
+			let drawn = cache.get(key);
+			if (!drawn) {
+				const visual = layout(row, caret);
+				drawn = {
+					row: visual ? serialize(visual.cells) : row,
+					caret: visual ? visual.caret : caret,
+					source: row,
+					sourceCaret: caret,
+					plain: visual ? visual.cells.map(cell => cell.text).join("").replace(MARKS, "") : "",
+				};
+				if (cache.size >= CACHE_ROWS) cache.delete(cache.keys().next().value!);
+				cache.set(key, drawn);
+			}
+			return drawn;
+		},
+		restore(copied) {
+			if (!HEBREW.test(copied) || UNMARKED.test(copied)) return undefined;
+			// Another omp in this terminal may have drawn it: only one that knows part of it answers.
+			let ours = false;
+			const restored = copied
+				.split("\n")
+				.map(raw => {
+					if (!HEBREW.test(raw)) return raw;
+					const line = raw.replace(MARKS, "");
+					const logical = lookup(line);
+					if (logical !== undefined) {
+						ours = true;
+						return logical;
+					}
+					// Drawn too long ago: reordering a visual row gives its logical one back, bar rare mixes.
+					return layout(line, -1)!.cells.map(cell => cell.text).join("").replace(MARKS, "");
+				})
+				.join("\n");
+			return ours ? restored : undefined;
+		},
 	};
 }
 
@@ -247,7 +347,7 @@ function caretColumn(run: readonly Cell[], index: number): number {
 }
 
 /** `frame` with its Hebrew rows in visual order; the same object when it has none. */
-export function renderFrame(frame: FramePlan, columns: number, render: RowRenderer): FramePlan {
+export function renderFrame(frame: FramePlan, columns: number, hebrew: HebrewRows): FramePlan {
 	const has = (rows: readonly (string | undefined)[] | undefined): boolean =>
 		rows?.some(row => row !== undefined && HEBREW.test(row)) ?? false;
 	const { history, viewport, fullscreen } = frame;
@@ -256,8 +356,8 @@ export function renderFrame(frame: FramePlan, columns: number, render: RowRender
 	let cursor = frame.cursor;
 	const screen = (rows: readonly string[]): string[] =>
 		rows.map((row, i) => {
-			if (frame.cursor?.row !== i) return render(row).row;
-			const drawn = render(row, frame.cursor.col);
+			if (frame.cursor?.row !== i) return hebrew.draw(row).row;
+			const drawn = hebrew.draw(row, frame.cursor.col);
 			cursor = { row: i, col: Math.min(drawn.caret, columns - 1) };
 			return drawn.row;
 		});
@@ -267,9 +367,9 @@ export function renderFrame(frame: FramePlan, columns: number, render: RowRender
 		...(history && {
 			history: {
 				...history,
-				rows: history.rows.map(row => render(row).row),
+				rows: history.rows.map(row => hebrew.draw(row).row),
 				...(history.originalRows && {
-					originalRows: history.originalRows.map(row => (row === undefined ? row : render(row).row)),
+					originalRows: history.originalRows.map(row => (row === undefined ? row : hebrew.draw(row).row)),
 				}),
 			},
 		}),
@@ -277,19 +377,65 @@ export function renderFrame(frame: FramePlan, columns: number, render: RowRender
 	};
 }
 
-/** Unwrapped methods, kept on the prototype so a reload replaces the wrapper instead of stacking one. */
-const ORIGINAL = Symbol.for("hebrew-rtl.original");
-type Methods = Pick<FrameWriter, "present" | "hold">;
+/** Output of a system command. UTF-8 whatever the session's locale. */
+async function run(...command: string[]): Promise<string> {
+	const child = Bun.spawn(command, {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		env: { ...process.env, LC_ALL: "en_US.UTF-8" },
+	});
+	return new Response(child.stdout).text();
+}
+
+/** Put Hebrew copied off the screen of `app` back in logical order. */
+function watchClipboard(app: string, hebrew: HebrewRows): void {
+	// Loading AppKit registers NSPasteboard; the function itself is not called.
+	dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", { NSApplicationLoad: { args: [], returns: "bool" } });
+	const { symbols: objc } = dlopen("/usr/lib/libobjc.A.dylib", {
+		objc_getClass: { args: ["ptr"], returns: "ptr" },
+		sel_registerName: { args: ["ptr"], returns: "ptr" },
+		objc_msgSend: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "ptr" },
+		objc_autoreleasePoolPush: { args: [], returns: "ptr" },
+		objc_autoreleasePoolPop: { args: ["ptr"], returns: "void" },
+	});
+	const c = (text: string) => Buffer.from(`${text}\0`);
+	const send = (target: Pointer | null, selector: string, a: Pointer | Buffer | null = null, b: Pointer | null = null) =>
+		objc.objc_msgSend(target, objc.sel_registerName(c(selector)), a, b);
+	const nsString = (text: string) => send(objc.objc_getClass(c("NSString")), "stringWithUTF8String:", c(text));
+	const board = send(objc.objc_getClass(c("NSPasteboard")), "generalPasteboard");
+
+	let seen = send(board, "changeCount");
+	setInterval(async () => {
+		const count = send(board, "changeCount");
+		if (count === seen) return;
+		seen = count;
+		const front = await run("lsappinfo", "info", "-only", "bundleid", (await run("lsappinfo", "front")).trim());
+		if (!front.includes(`"${app}"`)) return;
+		const logical = hebrew.restore(await run("pbpaste"));
+		// No await from this check to the write: a newer copy is left alone and gets its own turn.
+		if (logical === undefined || send(board, "changeCount") !== count) return;
+		const pool = objc.objc_autoreleasePoolPush();
+		send(board, "clearContents");
+		send(board, "setString:forType:", nsString(logical), nsString("public.utf8-plain-text"));
+		objc.objc_autoreleasePoolPop(pool);
+	}, CLIPBOARD_POLL_MS).unref();
+}
+
+const INSTALLED = Symbol.for("hebrew-rtl.installed");
 
 export default function hebrewRtl(_pi: ExtensionAPI): void {
-	if (process.platform !== "darwin" || process.env.TERM_PROGRAM !== "ghostty") return;
-	const prototype = FrameWriter.prototype as FrameWriter & { [ORIGINAL]?: Methods };
-	const original = (prototype[ORIGINAL] ??= { present: prototype.present, hold: prototype.hold });
-	const render = createRenderer();
+	const terminal = TERMINALS[process.env.TERM_PROGRAM ?? ""];
+	const prototype = FrameWriter.prototype as FrameWriter & { [INSTALLED]?: true };
+	if (process.platform !== "darwin" || !terminal || prototype[INSTALLED]) return;
+	prototype[INSTALLED] = true;
+	const hebrew = createRows(terminal.mark);
+	const { present, hold } = prototype;
 	prototype.present = function (frame) {
-		return original.present.call(this, renderFrame(frame, this.columns, render));
+		return present.call(this, renderFrame(frame, this.columns, hebrew));
 	};
 	prototype.hold = function (frame) {
-		original.hold.call(this, renderFrame(frame, this.columns, render));
+		hold.call(this, renderFrame(frame, this.columns, hebrew));
 	};
+	watchClipboard(terminal.app, hebrew);
 }

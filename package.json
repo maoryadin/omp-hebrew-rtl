@@ -1,7 +1,7 @@
 {
 	"name": "omp-hebrew-rtl",
-	"version": "0.1.0",
-	"description": "Readable right-to-left Hebrew for omp in Ghostty on macOS",
+	"version": "0.2.0",
+	"description": "Readable right-to-left Hebrew for omp in Ghostty and Orca on macOS",
 	"type": "module",
 	"license": "MIT",
 	"repository": "github:maoryadin/omp-hebrew-rtl",
