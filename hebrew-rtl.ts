@@ -35,9 +35,9 @@ const CACHE_ROWS = 8192;
 /** How often the clipboard's change counter is read (about a microsecond). */
 const CLIPBOARD_POLL_MS = 150;
 /** The marks of {@link TerminalProfile}, only after Hebrew: emoji hold joiners of their own. */
-const MARKS = /(?<=[\u0590-\u05ff\ufb1d-\ufb4f])[\u200d\u200e]/g;
-/** A Hebrew letter without its mark: text that was not (only) drawn here. */
-const UNMARKED = /[\u05d0-\u05f2\ufb1d-\ufb4f](?!\p{M}*[\u200d\u200e])/u;
+const MARKS = /(?<=[\u0590-\u05ff\ufb1d-\ufb4f]\p{M}*)[\u200d\u200e]+/gu;
+/** A character of {@link HEBREW} without its mark: text that was not (only) drawn here. */
+const UNMARKED = /[\u0590-\u05ff\ufb1d-\ufb4f](?!\p{M}*[\u200d\u200e])/u;
 
 interface TerminalProfile {
 	/** Bundle id: the clipboard is read only while this app is in front. */
@@ -155,9 +155,9 @@ export interface HebrewRows {
 	/** A styled row in visual order; `caret` is its column on the logical row, -1 for none. */
 	draw(row: string, caret?: number): Drawn;
 	/**
-	 * Text copied off the screen in logical order, or undefined when it was not drawn here. The marks
-	 * tell: logical text has none, so neither other text nor a restored copy is ever taken for a drawn
-	 * one.
+	 * Text copied off the screen in logical order, or undefined when it was not drawn here: every
+	 * Hebrew character drawn has a mark, and none returned has one. So other text is left alone, and a
+	 * result is never restored again.
 	 */
 	restore(copied: string): string | undefined;
 }
@@ -331,7 +331,7 @@ export function createRows(mark: string): HebrewRows {
 					return layout(line, -1)!.cells.map(cell => cell.text).join("").replace(MARKS, "");
 				})
 				.join("\n");
-			return ours ? restored : undefined;
+			return ours ? restored.replace(MARKS, "") : undefined;
 		},
 	};
 }
