@@ -1,0 +1,13 @@
+{
+	"name": "omp-hebrew-rtl",
+	"version": "0.1.0",
+	"description": "Readable right-to-left Hebrew for omp in Ghostty on macOS",
+	"type": "module",
+	"license": "MIT",
+	"repository": "github:maoryadin/omp-hebrew-rtl",
+	"keywords": ["omp", "oh-my-pi", "extension", "hebrew", "rtl", "bidi", "ghostty"],
+	"files": ["hebrew-rtl.ts"],
+	"omp": {
+		"extensions": ["./hebrew-rtl.ts"]
+	}
+}
